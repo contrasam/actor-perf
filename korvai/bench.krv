@@ -1,0 +1,338 @@
+// The workloads for Korvai. Keep in step with cajun/Bench.java: same actors, same messages, same checks.
+// README.md describes them, and what is printed.
+
+extern type Longs = "java.util.concurrent.atomic.AtomicLongArray"
+extern type Jvm = "java.lang.Runtime"
+extern "java.lang.System" {
+  fun nanoTime(): Int / {Java}
+  fun getProperty(name: String): Option[String] / {Java}
+  fun gc(): Unit / {Java}
+}
+extern "java.lang.Runtime" {
+  fun getRuntime(): Jvm / {Java}
+  fun totalMemory(r: Jvm): Int / {Java}
+  fun freeMemory(r: Jvm): Int / {Java}
+}
+extern "java.util.concurrent.atomic.AtomicLongArray" {
+  fun longs(size: Int): Longs / {Java} = "new"
+  fun put(a: Longs, i: Int, x: Int): Unit / {Java} = "set"
+  fun show(a: Longs): String / {Java} = "toString"
+}
+
+// ---- Messages ----
+
+type SinkMsg = Add(n: Int) | Collect(count: Int, done: Ref[Int])
+type PingMsg = Pong(left: Int) | Play(count: Int, done: Ref[Int])
+type GatherMsg = Result(value: Int) | Rounds(count: Int, done: Ref[Int])
+record Ping(left: Int, replyTo: Ref[PingMsg])
+record Item(n: Int)
+record Job(seed: Int, work: Int, replyTo: Ref[GatherMsg])
+record Get(n: Int, replyTo: Ref[Int])
+record Nap(millis: Int, replyTo: Ref[SinkMsg])
+record Produce(count: Int, to: Ref[SinkMsg])
+record Once(n: Int, to: Ref[SinkMsg])
+
+// ---- Actors ----
+
+// Adds up `count` numbers and reports the sum.
+fun sink(left: Int, sum: Int, done: Option[Ref[Int]]): Unit / {Actor[SinkMsg], Actors} =
+  match receive() {
+    Add(n) -> {
+      if left == 1 { report(done, sum + n) }
+      sink(left - 1, sum + n, done)
+    }
+    Collect(count, to) -> sink(count, 0, Some(to))
+  }
+
+fun report(done: Option[Ref[Int]], value: Int): Unit / {Actors} =
+  match done {
+    Some(to) -> send(to, value)
+    None -> ()
+  }
+
+fun producer(): Unit / {Actor[Produce], Actors} = {
+  val m = receive()
+  sendAll(m.to, 0, m.count)
+  producer()
+}
+
+fun sendAll(to: Ref[SinkMsg], i: Int, n: Int): Unit / {Actors} =
+  if i < n {
+    send(to, Add(i))
+    sendAll(to, i + 1, n)
+  } else { () }
+
+fun echo(): Unit / {Actor[Ping], Actors} = {
+  val m = receive()
+  send(m.replyTo, Pong(m.left))
+  echo()
+}
+
+fun pinger(to: Ref[Ping], seen: Int, done: Option[Ref[Int]]): Unit / {Actor[PingMsg], Actors} =
+  match receive() {
+    Pong(left) -> {
+      if left == 1 { report(done, seen + 1) } else { send(to, Ping(left - 1, self())) }
+      pinger(to, seen + 1, done)
+    }
+    Play(count, d) -> {
+      send(to, Ping(count, self()))
+      pinger(to, 0, Some(d))
+    }
+  }
+
+// Passes items on; the last stage hands them to the sink.
+fun stage(next: Ref[Item]): Unit / {Actor[Item], Actors} = {
+  send(next, Item(receive().n + 1))
+  stage(next)
+}
+
+fun lastStage(to: Ref[SinkMsg]): Unit / {Actor[Item], Actors} = {
+  send(to, Add(receive().n + 1))
+  lastStage(to)
+}
+
+fun worker(): Unit / {Actor[Job], Actors} = {
+  val m = receive()
+  send(m.replyTo, Result(work(m.seed + 1, m.work)))
+  worker()
+}
+
+fun work(x: Int, steps: Int): Int = if steps == 0 { x } else { work((x * 31 + 7) % 1000003, steps - 1) }
+
+// Gives each worker one job, waits for all the results, and starts over.
+fun gatherer(
+  workers: List[Ref[Job]], work: Int, size: Int, rounds: Int, open: Int, sum: Int, done: Option[Ref[Int]]
+): Unit / {Actor[GatherMsg], Actors} =
+  match receive() {
+    Result(v) if open > 1 -> gatherer(workers, work, size, rounds, open - 1, sum + v, done)
+    Result(v) -> {
+      if rounds == 1 { report(done, sum + v) } else { scatter(workers, work) }
+      gatherer(workers, work, size, rounds - 1, size, sum + v, done)
+    }
+    Rounds(count, d) -> {
+      scatter(workers, work)
+      gatherer(workers, work, size, count, size, 0, Some(d))
+    }
+  }
+
+fun scatter(workers: List[Ref[Job]], work: Int): Unit / {Actor[GatherMsg], Actors} = {
+  val me = self()
+  workers.fold(0) { i, w -> {
+    send(w, Job(i, work, me))
+    i + 1
+  } }
+  ()
+}
+
+fun answerer(): Unit / {Actor[Get], Actors} = {
+  val m = receive()
+  send(m.replyTo, m.n + 1)
+  answerer()
+}
+
+fun napper(): Unit / {Actor[Nap], Actors, Clock} = {
+  val m = receive()
+  Clock.sleep(m.millis.millis)
+  send(m.replyTo, Add(1))
+  napper()
+}
+
+fun oneShot(): Unit / {Actor[Once], Actors} = {
+  val m = receive()
+  send(m.to, Add(m.n))
+}
+
+fun idler(): Unit / {Actor[Once], Actors} = {
+  oneShot()
+  idler()
+}
+
+// ---- Workloads: each sets its actors up and measures what one iteration does ----
+
+record Params(name: String, n: Int, actors: Int, work: Int, warmup: Int, measure: Int)
+
+fun range(n: Int): List[Int] = rangeFrom(0, n, [])
+fun rangeFrom(i: Int, n: Int, all: List[Int]): List[Int] = if i == n { all } else { rangeFrom(i + 1, n, all.append(i)) }
+
+fun startSink(): Ref[SinkMsg] / {Actors} = spawn("sink") { sink(0, 0, None) }
+
+fun tellLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val to = startSink()
+  measured(p, None) {
+    send(to, Collect(p.n, self()))
+    sendAll(to, 0, p.n)
+    receive()
+  }
+}
+
+fun fanInLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val to = startSink()
+  val producers = range(p.actors).map { _ -> spawn("producer") { producer() } }
+  measured(p, None) {
+    send(to, Collect(p.n * p.actors, self()))
+    producers.forEach { r -> send(r, Produce(p.n, to)) }
+    receive()
+  }
+}
+
+fun pingPongLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val pingers = range(p.actors).map { _ -> {
+    val other = spawn("echo") { echo() }
+    spawn("pinger") { pinger(other, 0, None) }
+  } }
+  measured(p, None) {
+    pingers.forEach { r -> send(r, Play(p.n, self())) }
+    pingers.fold(0) { sum, _ -> sum + receive() }
+  }
+}
+
+fun pipelineLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val to = startSink()
+  val last = spawn("stage") { lastStage(to) }
+  val first = range(p.actors - 1).fold(last) { next, _ -> spawn("stage") { stage(next) } }
+  measured(p, None) {
+    send(to, Collect(p.n, self()))
+    sendItems(first, 0, p.n)
+    receive()
+  }
+}
+
+fun sendItems(to: Ref[Item], i: Int, n: Int): Unit / {Actors} =
+  if i < n {
+    send(to, Item(i))
+    sendItems(to, i + 1, n)
+  } else { () }
+
+fun scatterGatherLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val workers = range(p.actors).map { _ -> spawn("worker") { worker() } }
+  val g = spawn("gatherer") { gatherer(workers, p.work, p.actors, 0, 0, 0, None) }
+  measured(p, None) {
+    send(g, Rounds(p.n, self()))
+    receive()
+  }
+}
+
+fun askLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Fail[AskError]} = {
+  val a = spawn("answerer") { answerer() }
+  val latencies = longs(p.n)
+  measured(p, Some(latencies)) { askAll(a, latencies, 0, p.n, 0) }
+}
+
+fun askAll(a: Ref[Get], latencies: Longs, i: Int, n: Int, sum: Int): Int / {Actors, Java, Fail[AskError]} =
+  if i == n { sum } else {
+    val t = nanoTime()
+    val answer = ask(a, { r -> Get(i, r) }, 5.seconds)
+    latencies.put(i, nanoTime() - t)
+    askAll(a, latencies, i + 1, n, sum + answer)
+  }
+
+fun spawnLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+  val to = startSink()
+  measured(p, None) {
+    send(to, Collect(p.n, self()))
+    spawnAll(to, 0, p.n)
+    receive()
+  }
+}
+
+fun spawnAll(to: Ref[SinkMsg], i: Int, n: Int): Unit / {Actors} =
+  if i < n {
+    send(spawn("once") { oneShot() }, Once(i, to))
+    spawnAll(to, i + 1, n)
+  } else { () }
+
+fun blockingLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} = {
+  val to = startSink()
+  val nappers = range(p.actors).map { _ -> spawn("napper") { napper() } }
+  val rounds = range(p.n)
+  measured(p, None) {
+    send(to, Collect(p.n * p.actors, self()))
+    rounds.forEach { _ -> nappers.forEach { r -> send(r, Nap(p.work, to)) } }
+    receive()
+  }
+}
+
+fun idleLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} = {
+  val to = startSink()
+  val numbers = range(p.actors)
+  val before = usedHeap()
+  send(to, Collect(p.actors, self()))
+  val all = numbers.map { _ -> spawn("idler") { idler() } }
+  all.fold(0) { i, r -> {
+    send(r, Once(i, to))
+    i + 1
+  } }
+  println("M 1 ${receive()}")
+  Clock.sleep(1.second)
+  println("HEAP ${usedHeap() - before}")
+  println("IDLE-BEGIN")
+  Clock.sleep(p.work.millis)
+  println("IDLE-END")
+  all.forEach { r -> send(r, Once(0, to)) }   // Keeps them reachable until here.
+}
+
+// ---- Measuring ----
+
+fun usedHeap(): Int / {Java} = {
+  gc()
+  gc()
+  getRuntime().totalMemory() - getRuntime().freeMemory()
+}
+
+fun measured[e](p: Params, latencies: Option[Longs], iteration: () -> Int / {Java, Console | e}): Unit / {Java, Console | e} = {
+  phase("W", None, nanoTime(), p.warmup * 1000000, 0, iteration)
+  phase("M", latencies, nanoTime(), p.measure * 1000000, 0, iteration)
+}
+
+fun phase[e](
+  label: String, latencies: Option[Longs], begin: Int, nanos: Int, i: Int, iteration: () -> Int / {Java, Console | e}
+): Unit / {Java, Console | e} =
+  if i < 3 || nanoTime() - begin < nanos {
+    val t = nanoTime()
+    val check = iteration()
+    val took = nanoTime() - t
+    println("${label} ${took} ${check}")
+    match latencies {
+      Some(l) -> println("L ${l.show()}")
+      None -> ()
+    }
+    phase(label, latencies, begin, nanos, i + 1, iteration)
+  } else { () }
+
+fun number(name: String): Int / {Java, Fail[String]} =
+  match getProperty("bench.${name}") {
+    Some(text) -> match text.toInt {
+      Some(n) -> n
+      None -> fail("bench.${name} is not a number: ${text}")
+    }
+    None -> fail("bench.${name} is not set")
+  }
+
+type Problem = BadParams(text: String) | NoAnswer(error: AskError)
+
+fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[Problem]} =
+  match p.name {
+    "tell" -> tellLoad(p)
+    "fan-in" -> fanInLoad(p)
+    "ping-pong" -> pingPongLoad(p)
+    "pipeline" -> pipelineLoad(p)
+    "scatter-gather" -> scatterGatherLoad(p)
+    "ask" -> mapFail({ askLoad(p) }) { e -> NoAnswer(e) }
+    "spawn" -> spawnLoad(p)
+    "blocking" -> blockingLoad(p)
+    "idle" -> idleLoad(p)
+    _ -> fail(BadParams("no workload ${p.name}"))
+  }
+
+fun params(): Params / {Java, Fail[String]} = {
+  val name = match getProperty("bench.workload") {
+    Some(s) -> s
+    None -> fail("bench.workload is not set")
+  }
+  Params(name, number("n"), number("actors"), number("work"), number("warmup"), number("measure"))
+}
+
+fun main(): Unit / {Java, Console, Fail[Problem]} = {
+  val p = mapFail({ params() }) { text -> BadParams(text) }
+  Runtime.live.run { run(p) }
+}

@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Builds and runs the actor benchmarks. See README.md."""
+import argparse, glob, json, os, platform, shutil, statistics, subprocess, sys, threading, time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+WORK = os.path.join(ROOT, ".work")
+OUT = os.path.join(WORK, "out")
+EXE = os.path.join(OUT, "korvai-native")
+
+# What one operation is, and how much of it one iteration does. The same for every target: how long queues get
+# depends on it. README.md says what each workload is for.
+WORKLOADS = {
+    "tell":           dict(op="message", n=100_000, actors=1, work=0),
+    "fan-in":         dict(op="message", n=12_500, actors=8, work=0),
+    "pipeline":       dict(op="item", n=20_000, actors=4, work=0),
+    "ping-pong":      dict(op="round trip", n=500, actors=1, work=0),
+    "ping-pong-many": dict(op="round trip", n=500, actors=64, work=0, name="ping-pong"),
+    "ask":            dict(op="request", n=500, actors=1, work=0),
+    "scatter-gather": dict(op="job", n=100, actors=10, work=0),
+    "compute":        dict(op="job", n=10, actors=100, work=5_000, name="scatter-gather"),
+    "spawn":          dict(op="actor", n=2_000, actors=1, work=0),
+    "blocking":       dict(op="10 ms sleep", n=5, actors=1_000, work=10),
+    "idle":           dict(op="", n=0, actors=10_000, work=3_000),
+}
+TARGETS = {
+    "cajun-linked": "Cajun, its default LinkedMailbox without the limit of 10,000 messages",
+    "cajun-mpsc": "Cajun with MpscMailbox",
+    "cajun-stock": "Cajun exactly as `new ActorSystem()` makes it, which drops messages",
+    "korvai": "Korvai, built to a jar",
+    "korvai-native": "Korvai, built to a native executable",
+}
+DEFAULT_TARGETS = [t for t in TARGETS if t != "cajun-stock"]
+JVM = ["-Xms2g", "-Xmx2g", "-XX:+UseG1GC"]
+NATIVE = ["-Xms2g", "-Xmx2g"]
+
+
+def ops(name, w):
+    return w["n"] * w["actors"] if w.get("name", name) in ("fan-in", "ping-pong", "scatter-gather", "blocking") else w["n"]
+
+
+def expected(name, w):
+    """What each iteration has to answer. It shows that no message was lost or done twice."""
+    n, a, kind = w["n"], w["actors"], w.get("name", name)
+    upto = n * (n - 1) // 2
+    if kind == "scatter-gather":
+        total = 0
+        for x in range(1, a + 1):
+            for _ in range(w["work"]):
+                x = (x * 31 + 7) % 1000003
+            total += x
+        return n * total
+    return {"tell": upto, "fan-in": a * upto, "pipeline": upto + n * a, "ping-pong": n * a, "ask": upto + n,
+            "spawn": upto, "blocking": n * a, "idle": a * (a - 1) // 2}[kind]
+
+
+# ---- Building ----
+
+def die(text):
+    sys.exit("bench: " + text)
+
+
+def environment(**more):
+    env = {k: v for k, v in os.environ.items() if k not in ("JDK_JAVA_OPTIONS",)}
+    env.update(more)
+    return env
+
+
+def jdk(version):
+    """JAVA<version>_HOME, JAVA_HOME or one installed in the usual place."""
+    places = [os.environ.get(f"JAVA{version}_HOME"), os.environ.get("JAVA_HOME")]
+    places += sorted(glob.glob(f"/usr/lib/jvm/*{version}*")) + sorted(glob.glob(f"/Library/Java/JavaVirtualMachines/*{version}*/Contents/Home"))
+    for home in filter(None, places):
+        try:
+            with open(os.path.join(home, "release")) as f:
+                if f'JAVA_VERSION="{version}' in f.read() and os.path.exists(os.path.join(home, "bin", "javac")):
+                    return home
+        except OSError:
+            pass
+    die(f"there is no JDK {version}: set JAVA{version}_HOME")
+
+
+def sh(cmd, cwd=ROOT, **env):
+    print("+", " ".join(cmd)[:160], flush=True)
+    r = subprocess.run(cmd, cwd=cwd, env=environment(**env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if r.returncode:
+        die(f"failed with {r.returncode}:\n{r.stdout[-4000:]}")
+    return r.stdout
+
+
+def source(name):
+    """A checkout: <NAME>_HOME if set, as it is, and otherwise a clone of the commit in versions.json."""
+    own = os.environ.get(name.upper() + "_HOME")
+    if own:
+        return os.path.abspath(own)
+    with open(os.path.join(ROOT, "versions.json")) as f:
+        v = json.load(f)[name]
+    path = os.path.join(WORK, "src", name)
+    if not os.path.isdir(os.path.join(path, ".git")):
+        sh(["git", "clone", "-q", v["url"], path])
+    if git(path, "rev-parse", "HEAD") != v["commit"]:
+        sh(["git", "fetch", "-q", "origin"], cwd=path)
+        sh(["git", "checkout", "-q", v["commit"]], cwd=path)
+    return path
+
+
+def git(path, *args):
+    return subprocess.run(["git", *args], cwd=path, capture_output=True, text=True).stdout.strip()
+
+
+def describe(path):
+    return git(path, "rev-parse", "--short=10", "HEAD") + (" with local changes" if git(path, "status", "--porcelain", "-uno") else "")
+
+
+def build(targets):
+    os.makedirs(OUT, exist_ok=True)
+    java25, built = jdk(25), {}
+    if any(t.startswith("cajun") for t in targets):
+        cajun = source("cajun")
+        # Its Gradle is too old for JDK 25. The classes that it makes for 21 run on 25 just the same.
+        log = sh(["./gradlew", "-q", "--no-daemon", "--no-configuration-cache", "-I", os.path.join(ROOT, "cajun", "classpath.init.gradle"), ":lib:benchClasspath"],
+                 cwd=cajun, JAVA_HOME=jdk(21))
+        path = next(l[len("CLASSPATH="):] for l in log.splitlines() if l.startswith("CLASSPATH="))
+        classes = os.path.join(OUT, "cajun")
+        shutil.rmtree(classes, ignore_errors=True)
+        os.makedirs(classes)
+        sh([os.path.join(java25, "bin", "javac"), "-proc:none", "-nowarn", "-cp", path, "-d", classes, "cajun/Bench.java"])
+        shutil.copy(os.path.join(ROOT, "cajun", "logback.xml"), classes)
+        with open(os.path.join(OUT, "cajun.classpath"), "w") as f:
+            f.write(classes + os.pathsep + path)
+        built["cajun"] = describe(cajun)
+    if any(t.startswith("korvai") for t in targets):
+        korvai = source("korvai")
+        sh(["./gradlew", "-q", "--no-daemon", "installDist"], cwd=korvai, JAVA_HOME=java25)
+        cli = os.path.join(korvai, "build", "install", "korvai", "bin", "korvai")
+        sh([cli, "build", "-o", os.path.join(OUT, "korvai.jar"), "korvai/bench.krv"], JAVA_HOME=java25)
+        built["korvai"] = describe(korvai)
+        if "korvai-native" in targets:
+            if not os.environ.get("GRAALVM_HOME"):
+                die("korvai-native needs GraalVM for JDK 25.0.3 or later: set GRAALVM_HOME, or leave it out with --targets")
+            sh([cli, "build", "--native", "-o", EXE, "korvai/bench.krv"], JAVA_HOME=java25)
+            built["graalvm"] = sh([os.path.join(os.environ["GRAALVM_HOME"], "bin", "native-image"), "--version"]).strip().splitlines()[-2]
+    path = os.path.join(OUT, "built.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            built = json.load(f) | built
+    with open(path, "w") as f:
+        json.dump(built, f)
+
+
+# ---- Running ----
+
+def command(target, w, name, warmup, measure):
+    props = [f"-Dbench.{k}={v}" for k, v in dict(
+        workload=w.get("name", name), n=w["n"], actors=w["actors"], work=w["work"], warmup=warmup, measure=measure).items()]
+    java = os.path.join(jdk(25), "bin", "java")
+    if target == "korvai-native":
+        return [EXE, *NATIVE, *props]
+    if target == "korvai":
+        return [java, *JVM, *props, "-jar", os.path.join(OUT, "korvai.jar")]
+    with open(os.path.join(OUT, "cajun.classpath")) as f:
+        return [java, *JVM, *props, "-Dbench.variant=" + target.split("-")[1], "-cp", f.read(), "Bench"]
+
+
+def cpu_seconds(pid):
+    """Processor time that the process has used so far, or None where there is no /proc."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except OSError:
+        return None
+
+
+def fork(target, name, warmup, measure):
+    """Runs one process and gives what it measured, or why that does not count."""
+    w = WORKLOADS[name]
+    # Whatever the shell adds to every JVM should not be in the measurement.
+    env = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")}
+    p = subprocess.Popen(command(target, w, name, warmup, measure), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    err = []
+    reader = threading.Thread(target=lambda: err.append(p.stderr.read()))
+    reader.start()
+    limit = threading.Timer((warmup + measure) / 1000 + 90, p.kill)
+    limit.start()
+    warm, took, checks, latencies, result, idle = [], [], [], [], {}, None
+    for line in p.stdout:
+        key, _, rest = line.strip().partition(" ")
+        if key in ("W", "M"):
+            ns, check = map(int, rest.split())
+            (warm if key == "W" else took).append(ns)
+            checks.append(check)
+        elif key == "L":
+            latencies += map(int, rest.strip("[]").split(", "))
+        elif key == "HEAP":
+            result["bytes_per_actor"] = int(rest) / w["actors"]
+        elif key == "IDLE-BEGIN":
+            idle = (time.monotonic(), cpu_seconds(p.pid))
+        elif key == "IDLE-END" and idle[1] is not None:
+            result["idle_cores"] = (cpu_seconds(p.pid) - idle[1]) / (time.monotonic() - idle[0])
+    p.wait()
+    limit.cancel()
+    reader.join()
+    if p.returncode or not took:
+        return {"error": f"exit code {p.returncode}: " + (err[0].strip()[:300] or "it took too long")}
+    wrong = sum(c != expected(name, w) for c in checks)
+    if wrong:
+        return {"error": f"{wrong} of {len(checks)} iterations gave a wrong answer, so messages were lost"}
+    if name != "idle":
+        result["iterations_ns"] = took
+        result["warmup_iterations"] = len(warm)
+        result["ns_per_op"] = statistics.median(took) / ops(name, w)
+    if latencies:
+        latencies.sort()
+        result["latency_ns"] = {q: latencies[min(len(latencies) - 1, int(len(latencies) * float(q) / 100))] for q in ("50", "99", "99.9")}
+    return result
+
+
+def run(a):
+    for t in a.targets:
+        need = EXE if t == "korvai-native" else os.path.join(OUT, "korvai.jar" if t == "korvai" else "cajun.classpath")
+        if not os.path.exists(need):
+            die(f"{t} is not built: run ./bench build")
+    with open(os.path.join(OUT, "built.json")) as f:
+        built = json.load(f)
+    cpu = platform.processor()
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as f:
+            cpu = next((l.split(":")[1].strip() for l in f if l.startswith("model name")), cpu)
+    with open(os.path.join(jdk(25), "release")) as f:
+        version = next(l.split('"')[1] for l in f if l.startswith("JAVA_VERSION="))
+    results = {n: {t: [] for t in a.targets} for n in a.workloads}
+    data = dict(date=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), cpu=cpu, cores=os.cpu_count(), os=platform.platform(), jdk=version,
+                jvm_flags=JVM, native_flags=NATIVE, built=built, forks=a.forks, warmup_ms=a.warmup, measure_ms=a.measure,
+                workloads={n: WORKLOADS[n] for n in a.workloads}, results=results)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    # Forks of the targets take turns, so that a slow spell of the machine hits all of them.
+    for i in range(a.forks):
+        for n in a.workloads:
+            for t in a.targets if i % 2 == 0 else a.targets[::-1]:
+                r = fork(t, n, a.warmup, a.measure)
+                results[n][t].append(r)
+                said = r.get("error") or (f"{r['ns_per_op']:,.0f} ns/op" if "ns_per_op" in r else f"{r['bytes_per_actor']:,.0f} bytes per actor")
+                print(f"fork {i + 1}/{a.forks}  {n:15} {t:14} {said}", flush=True)
+                with open(a.out + ".json", "w") as f:
+                    json.dump(data, f)
+    text = report(data)
+    with open(a.out + ".md", "w") as f:
+        f.write(text)
+    print("\n" + text + f"\nwritten to {a.out}.json and {a.out}.md")
+
+
+# ---- Reporting ----
+
+def quantity(x):
+    for unit, size in (("M", 1e6), ("k", 1e3)):
+        if x >= size:
+            return f"{x / size:.3g}{unit}" if x < 999.5 * size else f"{x / size:.0f}{unit}"
+    return f"{x:.3g}"
+
+
+def duration(ns):
+    for unit, size in (("s", 1e9), ("ms", 1e6), ("µs", 1e3)):
+        if ns >= size:
+            return f"{ns / size:.3g} {unit}" if ns < 999.5 * size else f"{ns / size:.0f} {unit}"
+    return f"{ns:.0f} ns"
+
+
+def table(rows):
+    head, *body = rows
+    line = lambda r: "| " + " | ".join(r) + " |"
+    return "\n".join([line(head), line(["---"] + ["---:"] * (len(head) - 1)), *map(line, body)])
+
+
+def drift(took):
+    """How much slower the last quarter of the iterations was than the first."""
+    k = max(1, len(took) // 4)
+    return statistics.median(took[-k:]) / statistics.median(took[:k])
+
+
+def report(d):
+    targets = list(next(iter(d["results"].values())))
+    out = [f"# Results of {d['date']}", "",
+           f"{d['cpu']}, {d['cores']} cores, JDK {d['jdk']}. " + ", ".join(f"{k} {v}" for k, v in d["built"].items()) + ".",
+           f"{d['forks']} processes for each number, each with {d['warmup_ms'] / 1000:g} s of warm-up and {d['measure_ms'] / 1000:g} s of measuring.", ""]
+    main = {n: r for n, r in d["results"].items() if n != "idle"}
+    failures = []
+
+    def cell(name, target, show):
+        forks = d["results"][name][target]
+        bad = [f["error"] for f in forks if "error" in f]
+        if bad:
+            failures.append(f"- **{name}, {target}**: {bad[0]}")
+            return "failed"
+        return show(forks)
+
+    if main:
+        def throughput(name):
+            def show(forks):
+                v = [1e9 / f["ns_per_op"] for f in forks]
+                mid = statistics.median(v)
+                spread = max(mid - min(v), max(v) - mid) / mid * 100
+                return quantity(mid) + (f" ±{spread:.0f}%" if len(v) > 1 else "")
+            return show
+        out += ["## Operations per second", "", "The median of the processes, and how far the furthest one is from it. Higher is better.", "",
+                table([["Workload", "Operation", *targets]] + [[n, d["workloads"][n]["op"], *(cell(n, t, throughput(n)) for t in targets)] for n in main]), ""]
+    unsteady = []
+    for n in main:
+        for t in targets:
+            forks = d["results"][n][t]
+            if all("iterations_ns" in f for f in forks):
+                x = statistics.median(drift(f["iterations_ns"]) for f in forks)
+                if not 1 / 1.25 < x < 1.25:
+                    unsteady.append(f"- **{n}, {t}**: ended {x:.1f} times as slow as it began" if x > 1 else f"- **{n}, {t}**: ended {1 / x:.1f} times as fast as it began")
+    if unsteady:
+        out += ["### Not steady", "", "These changed while they were measured, so the number depends on how long that took.", "", *unsteady, ""]
+    if "ask" in main:
+        rows = [["", *targets]]
+        for q in ("50", "99", "99.9"):
+            rows.append([f"{q}%", *(cell("ask", t, lambda forks: duration(statistics.median(f["latency_ns"][q] for f in forks))) for t in targets)])
+        out += ["## Latency of `ask`", "", "That many of the requests took at most this long. Lower is better.", "", table(rows), ""]
+    if "idle" in d["results"]:
+        med = lambda key, show: lambda forks: show(statistics.median(f[key] for f in forks)) if all(key in f for f in forks) else "not measured"
+        out += [f"## {d['workloads']['idle']['actors']:,} idle actors", "", "Lower is better.", "", table([
+            ["", *targets],
+            ["Heap for each actor", *(cell("idle", t, med("bytes_per_actor", lambda x: f"{x:,.0f} bytes")) for t in targets)],
+            ["Processor cores kept busy", *(cell("idle", t, med("idle_cores", lambda x: f"{x:.2f}")) for t in targets)]]), ""]
+    if failures:
+        out += ["## Failures", "", *dict.fromkeys(failures), ""]
+    return "\n".join(out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def several(known):
+        def parse(text):
+            names = text.split(",")
+            for n in names:
+                if n not in known:
+                    raise argparse.ArgumentTypeError(f"{n} is not one of {', '.join(known)}")
+            return names
+        return parse
+
+    for name, about in (("build", "get and build Cajun, Korvai and the workloads"), ("run", "run the benchmarks")):
+        s = sub.add_parser(name, help=about)
+        s.add_argument("--targets", type=several(TARGETS), default=DEFAULT_TARGETS, help="comma separated: " + ", ".join(TARGETS))
+    s.add_argument("--workloads", type=several(WORKLOADS), default=list(WORKLOADS), help="comma separated: " + ", ".join(WORKLOADS))
+    s.add_argument("--forks", type=int, default=3, help="processes for each number")
+    s.add_argument("--warmup", type=int, default=8000, help="milliseconds")
+    s.add_argument("--measure", type=int, default=3000, help="milliseconds")
+    s.add_argument("--quick", action="store_true", help="one short process each: to see that everything works, not for numbers")
+    s.add_argument("--out", default=os.path.join(ROOT, "results", "latest"), help="where to write, without .json and .md")
+    r = sub.add_parser("report", help="print the report of a result file")
+    r.add_argument("file")
+    a = p.parse_args()
+    if a.cmd == "build":
+        build(a.targets)
+    elif a.cmd == "run":
+        if a.quick:
+            a.forks, a.warmup, a.measure = 1, 500, 500
+        run(a)
+    else:
+        with open(a.file) as f:
+            print(report(json.load(f)))
+
+
+if __name__ == "__main__":
+    main()

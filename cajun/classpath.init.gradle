@@ -1,0 +1,12 @@
+// Adds a task that prints what an application depending on Cajun would have on its class path, in Gradle's order.
+// The order matters: `lib` and `cajun-mailbox` both contain MpscMailbox and others, and the first one wins.
+allprojects {
+    afterEvaluate { p ->
+        if (p.path == ':lib') p.tasks.register('benchClasspath') {
+            dependsOn 'jar'
+            def files = p.files(p.tasks.named('jar'), p.configurations.runtimeClasspath)
+            dependsOn files
+            doLast { println 'CLASSPATH=' + files.asPath }
+        }
+    }
+}
