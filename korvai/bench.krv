@@ -299,40 +299,41 @@ fun phase[e](
     phase(label, latencies, begin, nanos, i + 1, iteration)
   } else { () }
 
-fun number(name: String): Int / {Java, Fail[String]} =
+fun setting(name: String): String / {Java} =
   match getProperty("bench.${name}") {
-    Some(text) -> match text.toInt {
-      Some(n) -> n
-      None -> fail("bench.${name} is not a number: ${text}")
+    Some(text) -> text
+    None -> {
+      assert(false, "bench.${name} is not set")
+      ""
     }
-    None -> fail("bench.${name} is not set")
   }
 
-type Problem = BadParams(text: String) | NoAnswer(error: AskError)
+fun number(name: String): Int / {Java} =
+  match setting(name).toInt {
+    Some(n) -> n
+    None -> {
+      assert(false, "bench.${name} is not a number")
+      0
+    }
+  }
 
-fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[Problem]} =
+fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[AskError]} =
   match p.name {
     "tell" -> tellLoad(p)
     "fan-in" -> fanInLoad(p)
     "ping-pong" -> pingPongLoad(p)
     "pipeline" -> pipelineLoad(p)
     "scatter-gather" -> scatterGatherLoad(p)
-    "ask" -> mapFail({ askLoad(p) }) { e -> NoAnswer(e) }
+    "ask" -> askLoad(p)
     "spawn" -> spawnLoad(p)
     "blocking" -> blockingLoad(p)
     "idle" -> idleLoad(p)
-    _ -> fail(BadParams("no workload ${p.name}"))
+    _ -> assert(false, "no workload ${p.name}")
   }
 
-fun params(): Params / {Java, Fail[String]} = {
-  val name = match getProperty("bench.workload") {
-    Some(s) -> s
-    None -> fail("bench.workload is not set")
-  }
-  Params(name, number("n"), number("actors"), number("work"), number("warmup"), number("measure"))
-}
-
-fun main(): Unit / {Java, Console, Fail[Problem]} = {
-  val p = mapFail({ params() }) { text -> BadParams(text) }
+// Without a handler around it: inside of one that actors know, each call of Java goes through a thread of its own,
+// which takes some 15 microseconds. `ask` would then measure how it reads the clock.
+fun main(): Unit / {Java, Console, Fail[AskError]} = {
+  val p = Params(setting("workload"), number("n"), number("actors"), number("work"), number("warmup"), number("measure"))
   Runtime.live.run { run(p) }
 }

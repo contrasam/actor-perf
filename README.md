@@ -1,7 +1,15 @@
 # actor-perf
 
 The same actor workloads for [Cajun](https://github.com/CajunSystems/cajun) and [Korvai](https://github.com/CajunSystems/korvai), measured in the same way.
-The latest full run is in [`results/baseline.md`](results/baseline.md).
+
+| Results | Of |
+| --- | --- |
+| [`results/baseline.md`](results/baseline.md) | Cajun and Korvai, the commits in `versions.json` |
+| [`results/korvai-pr33.md`](results/korvai-pr33.md) | [Korvai PR 33](https://github.com/CajunSystems/korvai/pull/33) at `6d7e232`, without a lock for sending and receiving |
+
+**Do not use `ask` in the results of PR 33.** The workload read the clock inside a handler then, where a call of Java takes some 15 µs since
+Korvai `b23c9cc`. That is fixed in `bench.krv`, but not measured again in full. In two short runs each the PR took 36 µs for a request, and `b23c9cc` 42 to 45 µs.
+The baseline is from the older `e88044a`, which did not have that cost.
 
 ```bash
 ./bench build
@@ -93,4 +101,5 @@ Add it to `TARGETS`, `build` and `command` in [`bench`](bench). A workload goes 
 
 - Differences below the `±` of the report mean nothing. Shared cloud machines are noisy: use a quiet one, with the same power settings, for numbers that matter.
 - The number of cores decides much, above all in `fan-in`, `ping-pong-many` and `compute`. Compare only results of one machine.
-- `idle_cores` is measured on Linux only.
+- `ask` reads the clock around each request. Korvai does that by calling Java, which adds some microseconds.
+- The processor time of `idle` is measured on Linux only.
