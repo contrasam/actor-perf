@@ -331,8 +331,8 @@ fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[AskEr
     _ -> assert(false, "no workload ${p.name}")
   }
 
-// Without a handler around it: inside of one that actors know, each call of Java goes through a thread of its own,
-// which takes some 15 microseconds. `ask` would then measure how it reads the clock.
+// Without a handler around it: inside of one that actors know, Korvai b23c9cc made each call of Java on a thread of its own,
+// which took some 15 microseconds. `ask` then measured how it reads the clock.
 fun main(): Unit / {Java, Console, Fail[AskError]} = {
   val p = Params(setting("workload"), number("n"), number("actors"), number("work"), number("warmup"), number("measure"))
   Runtime.live.run { run(p) }
