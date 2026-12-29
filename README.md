@@ -4,9 +4,9 @@ The same actor workloads for [Cajun](https://github.com/CajunSystems/cajun) and 
 
 | Results | Of |
 | --- | --- |
-| [`results/baseline.md`](results/baseline.md) | Cajun and Korvai, the commits in `versions.json` |
-| [`results/before-pr37.md`](results/before-pr37.md) | The same with Korvai `4dc4cbe`, before PR 37 made `ask` faster |
-| [`results/before-pr33.md`](results/before-pr33.md) | The same with Korvai `e88044a`, before PR 33 |
+| [`results/before-rewrite.md`](results/before-rewrite.md) | Cajun `ac25cf5` and Korvai `295a61f`, before Korvai's new runtime |
+| [`results/before-pr37.md`](results/before-pr37.md) | The same Cajun with Korvai `4dc4cbe`, before PR 37 made `ask` faster |
+| [`results/before-pr33.md`](results/before-pr33.md) | The same Cajun with Korvai `e88044a`, before PR 33 |
 | [`results/korvai-pr33.md`](results/korvai-pr33.md) | [Korvai PR 33](https://github.com/CajunSystems/korvai/pull/33) at `6d7e232`, without a lock for sending and receiving |
 
 **Do not use `ask` in the results of PR 33.** The workload read the clock inside a handler then, where a call of Java takes some 15 µs since
@@ -21,7 +21,7 @@ Korvai `e88044a` did not have that cost, and `4dc4cbe` no longer has it.
 ./bench run
 ```
 
-`build` clones the commits in [`versions.json`](versions.json) and builds them. `run` takes some 25 minutes and writes
+`build` clones the commits in [`versions.json`](versions.json) and builds them. `run` takes some 35 minutes and writes
 `results/latest.md` and `.json`. For a first look, or for part of it:
 
 ```bash
@@ -38,9 +38,11 @@ Korvai `e88044a` did not have that cost, and `4dc4cbe` no longer has it.
 KORVAI_HOME=~/korvai ./bench build --targets korvai && ./bench run --targets korvai --out results/my-change
 ```
 
+Korvai has to be `4c5dde4` or later, as `bench.krv` uses its effect `Blocking`. For an older one, check out `432f0a2` of this repository.
+
 **Needs** Python 3.9, git, JDK 25.0.3 or later (runs everything), JDK 21 (only for Cajun's Gradle) and, for
 `korvai-native`, [GraalVM](https://www.graalvm.org/downloads/) for JDK 25.0.3 or later. They are found through `JAVA25_HOME`, `JAVA21_HOME` and `GRAALVM_HOME`.
-Without GraalVM, use `--targets cajun-linked,cajun-mpsc,korvai`.
+Without GraalVM, use `--targets cajun-linked,cajun-mpsc,korvai,korvai-rt`.
 
 ## Targets
 
@@ -51,6 +53,7 @@ Without GraalVM, use `--targets cajun-linked,cajun-mpsc,korvai`.
 | `cajun-stock` | `new ActorSystem()` as it comes. Not run by default: it loses messages, so `tell` and the like fail |
 | `korvai` | `korvai build`, run on the same JVM as Cajun |
 | `korvai-native` | `korvai build --native`. Its garbage collector is native-image's default, not G1 |
+| `korvai-rt` | Korvai's new runtime, [`korvai.rt`](https://github.com/CajunSystems/korvai/blob/main/docs/runtime-rewrite.md), on the same JVM. `korvai build` does not use it yet, so [`korvai/Launch.java`](korvai/Launch.java) compiles and runs the program in one process |
 
 ## Workloads
 
