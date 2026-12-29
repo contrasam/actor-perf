@@ -210,7 +210,8 @@ def fork(target, name, warmup, measure):
     reader.join()
     if p.returncode or not took:
         return {"error": f"exit code {p.returncode}: " + (err[0].strip()[:300] or "it took too long")}
-    wrong = sum(c != expected(name, w) for c in checks)
+    right = expected(name, w)
+    wrong = sum(c != right for c in checks)
     if wrong:
         return {"error": f"{wrong} of {len(checks)} iterations gave a wrong answer, so messages were lost"}
     if name != "idle":
