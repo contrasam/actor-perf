@@ -6,6 +6,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(ROOT, ".work")
 OUT = os.path.join(WORK, "out")
 EXE = os.path.join(OUT, "korvai-native")
+RT = os.path.join(OUT, "korvai-rt")
 
 # What one operation is, and how much of it one iteration does. The same for every target: how long queues get
 # depends on it. README.md says what each workload is for.
@@ -28,6 +29,7 @@ TARGETS = {
     "cajun-stock": "Cajun exactly as `new ActorSystem()` makes it, which drops messages",
     "korvai": "Korvai, built to a jar",
     "korvai-native": "Korvai, built to a native executable",
+    "korvai-rt": "Korvai on its new runtime, which `korvai build` does not use yet",
 }
 DEFAULT_TARGETS = [t for t in TARGETS if t != "cajun-stock"]
 JVM = ["-Xms2g", "-Xmx2g", "-XX:+UseG1GC"]
@@ -134,6 +136,10 @@ def build(targets):
         cli = os.path.join(korvai, "build", "install", "korvai", "bin", "korvai")
         sh([cli, "build", "-o", os.path.join(OUT, "korvai.jar"), "korvai/bench.krv"], JAVA_HOME=java25)
         built["korvai"] = describe(korvai)
+        if "korvai-rt" in targets:
+            shutil.rmtree(RT, ignore_errors=True)
+            shutil.copytree(os.path.join(korvai, "build", "install", "korvai", "lib"), RT)
+            sh([os.path.join(java25, "bin", "javac"), "-cp", os.path.join(RT, "*"), "-d", RT, "korvai/Launch.java"])
         if "korvai-native" in targets:
             if not os.environ.get("GRAALVM_HOME"):
                 die("korvai-native needs GraalVM for JDK 25.0.3 or later: set GRAALVM_HOME, or leave it out with --targets")
@@ -157,6 +163,8 @@ def command(target, w, name, warmup, measure):
         return [EXE, *NATIVE, *props]
     if target == "korvai":
         return [java, *JVM, *props, "-jar", os.path.join(OUT, "korvai.jar")]
+    if target == "korvai-rt":
+        return [java, *JVM, *props, "-cp", RT + os.pathsep + os.path.join(RT, "*"), "Launch", os.path.join(ROOT, "korvai", "bench.krv")]
     with open(os.path.join(OUT, "cajun.classpath")) as f:
         return [java, *JVM, *props, "-Dbench.variant=" + target.split("-")[1], "-cp", f.read(), "Bench"]
 
@@ -217,7 +225,7 @@ def fork(target, name, warmup, measure):
 
 def run(a):
     for t in a.targets:
-        need = EXE if t == "korvai-native" else os.path.join(OUT, "korvai.jar" if t == "korvai" else "cajun.classpath")
+        need = {"korvai": os.path.join(OUT, "korvai.jar"), "korvai-native": EXE, "korvai-rt": os.path.join(RT, "Launch.class")}.get(t, os.path.join(OUT, "cajun.classpath"))
         if not os.path.exists(need):
             die(f"{t} is not built: run ./bench build")
     with open(os.path.join(OUT, "built.json")) as f:

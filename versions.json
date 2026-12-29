@@ -1,4 +1,4 @@
 {
-  "cajun": {"url": "https://github.com/CajunSystems/cajun", "commit": "ac25cf5f3c7ebaa275530a4833ea246ed5dda88e"},
-  "korvai": {"url": "https://github.com/CajunSystems/korvai", "commit": "295a61fb4fa6cba9da22ea18eb41bd9342cb9fdfd50be67df4c4ecefa5b66e9c"}
+  "cajun": {"url": "https://github.com/CajunSystems/cajun", "commit": "2a1a37b270a18af8879f5b924670b4670a0d12f7"},
+  "korvai": {"url": "https://github.com/CajunSystems/korvai", "commit": "4c5dde4fab9a349b304bad05dbefb273e6b126707f9301061ed5409ed7c39f9c"}
 }

@@ -6,12 +6,12 @@ extern type Jvm = "java.lang.Runtime"
 extern "java.lang.System" {
   fun nanoTime(): Int / {Java}
   fun getProperty(name: String): Option[String] / {Java}
-  fun gc(): Unit / {Java}
+  fun gc(): Unit / {Blocking}
 }
 extern "java.lang.Runtime" {
-  fun getRuntime(): Jvm / {Java}
-  fun totalMemory(r: Jvm): Int / {Java}
-  fun freeMemory(r: Jvm): Int / {Java}
+  fun getRuntime(): Jvm / {Blocking}
+  fun totalMemory(r: Jvm): Int / {Blocking}
+  fun freeMemory(r: Jvm): Int / {Blocking}
 }
 extern "java.util.concurrent.atomic.AtomicLongArray" {
   fun longs(size: Int): Longs / {Java} = "new"
@@ -156,7 +156,7 @@ fun rangeFrom(i: Int, n: Int, all: List[Int]): List[Int] = if i == n { all } els
 
 fun startSink(): Ref[SinkMsg] / {Actors} = spawn("sink") { sink(0, 0, None) }
 
-fun tellLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun tellLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val to = startSink()
   measured(p, None) {
     send(to, Collect(p.n, self()))
@@ -165,7 +165,7 @@ fun tellLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
   }
 }
 
-fun fanInLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun fanInLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val to = startSink()
   val producers = range(p.actors).map { _ -> spawn("producer") { producer() } }
   measured(p, None) {
@@ -175,7 +175,7 @@ fun fanInLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
   }
 }
 
-fun pingPongLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun pingPongLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val pingers = range(p.actors).map { _ -> {
     val other = spawn("echo") { echo() }
     spawn("pinger") { pinger(other, 0, None) }
@@ -186,7 +186,7 @@ fun pingPongLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
   }
 }
 
-fun pipelineLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun pipelineLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val to = startSink()
   val last = spawn("stage") { lastStage(to) }
   val first = range(p.actors - 1).fold(last) { next, _ -> spawn("stage") { stage(next) } }
@@ -203,7 +203,7 @@ fun sendItems(to: Ref[Item], i: Int, n: Int): Unit / {Actors} =
     sendItems(to, i + 1, n)
   } else { () }
 
-fun scatterGatherLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun scatterGatherLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val workers = range(p.actors).map { _ -> spawn("worker") { worker() } }
   val g = spawn("gatherer") { gatherer(workers, p.work, p.actors, 0, 0, 0, None) }
   measured(p, None) {
@@ -212,7 +212,7 @@ fun scatterGatherLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
   }
 }
 
-fun askLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Fail[AskError]} = {
+fun askLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console, Fail[AskError]} = {
   val a = spawn("answerer") { answerer() }
   val latencies = longs(p.n)
   measured(p, Some(latencies)) { askAll(a, latencies, 0, p.n, 0) }
@@ -226,7 +226,7 @@ fun askAll(a: Ref[Get], latencies: Longs, i: Int, n: Int, sum: Int): Int / {Acto
     askAll(a, latencies, i + 1, n, sum + answer)
   }
 
-fun spawnLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console} = {
+fun spawnLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console} = {
   val to = startSink()
   measured(p, None) {
     send(to, Collect(p.n, self()))
@@ -241,7 +241,7 @@ fun spawnAll(to: Ref[SinkMsg], i: Int, n: Int): Unit / {Actors} =
     spawnAll(to, i + 1, n)
   } else { () }
 
-fun blockingLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} = {
+fun blockingLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console, Clock} = {
   val to = startSink()
   val nappers = range(p.actors).map { _ -> spawn("napper") { napper() } }
   val rounds = range(p.n)
@@ -252,7 +252,7 @@ fun blockingLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} =
   }
 }
 
-fun idleLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} = {
+fun idleLoad(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console, Clock} = {
   val to = startSink()
   val numbers = range(p.actors)
   val before = usedHeap()
@@ -273,20 +273,20 @@ fun idleLoad(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock} = {
 
 // ---- Measuring ----
 
-fun usedHeap(): Int / {Java} = {
+fun usedHeap(): Int / {Blocking} = {
   gc()
   gc()
   getRuntime().totalMemory() - getRuntime().freeMemory()
 }
 
-fun measured[e](p: Params, latencies: Option[Longs], iteration: () -> Int / {Java, Console | e}): Unit / {Java, Console | e} = {
+fun measured[e](p: Params, latencies: Option[Longs], iteration: () -> Int / {Java, Blocking, Console | e}): Unit / {Java, Blocking, Console | e} = {
   phase("W", None, nanoTime(), p.warmup * 1000000, 0, iteration)
   phase("M", latencies, nanoTime(), p.measure * 1000000, 0, iteration)
 }
 
 fun phase[e](
-  label: String, latencies: Option[Longs], begin: Int, nanos: Int, i: Int, iteration: () -> Int / {Java, Console | e}
-): Unit / {Java, Console | e} =
+  label: String, latencies: Option[Longs], begin: Int, nanos: Int, i: Int, iteration: () -> Int / {Java, Blocking, Console | e}
+): Unit / {Java, Blocking, Console | e} =
   if i < 3 || nanoTime() - begin < nanos {
     val t = nanoTime()
     val check = iteration()
@@ -317,7 +317,7 @@ fun number(name: String): Int / {Java} =
     }
   }
 
-fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[AskError]} =
+fun run(p: Params): Unit / {Actor[Int], Actors, Java, Blocking, Console, Clock, Fail[AskError]} =
   match p.name {
     "tell" -> tellLoad(p)
     "fan-in" -> fanInLoad(p)
@@ -333,7 +333,7 @@ fun run(p: Params): Unit / {Actor[Int], Actors, Java, Console, Clock, Fail[AskEr
 
 // Without a handler around it: inside of one that actors know, Korvai b23c9cc made each call of Java on a thread of its own,
 // which took some 15 microseconds. `ask` then measured how it reads the clock.
-fun main(): Unit / {Java, Console, Fail[AskError]} = {
+fun main(): Unit / {Java, Blocking, Console, Fail[AskError]} = {
   val p = Params(setting("workload"), number("n"), number("actors"), number("work"), number("warmup"), number("measure"))
   Runtime.live.run { run(p) }
 }
